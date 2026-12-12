@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,93 @@ def _collect_candidates(source_index: dict[str, Any]) -> list[dict[str, Any]]:
             for sentence in _sentences(chunks[index + 1]):
                 candidates.append({"source": source, "page": page_number, "quote": sentence})
     return candidates
+
+
+_STOPWORDS = set("about above after again against along among and are because been before being below between both but can could did does doing down during each few for from further had has have having her here hers him his how into its itself just more most not now off once only other our out over own same she should some such than that the their them then there these they this those through too under until very was were what when where which while who whom why will with you your study studies results result research method methods using used use".split())
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_])[-+±]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?%?")
+_LABEL_RE = re.compile(r"(?i)\b(?:fig(?:ure)?s?\.?|tables?)\s*S?\d+(?:[.:-]\d+)*[A-Z]?|(?:图|表)\s*S?\d+(?:[.:-]\d+)*[A-Z]?")
+
+
+def _features(text: str) -> set[str]:
+    lowered = text.casefold()
+    words = {word for word in re.findall(r"[a-z][a-z-]{3,}", lowered) if word not in _STOPWORDS}
+    for sequence in re.findall(r"[\u3400-\u9fff]{2,}", text):
+        words.update(sequence[index:index + 2] for index in range(len(sequence) - 1))
+    return words
+
+
+def _prepare_paper_index(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    prepared = [dict(candidate, features=_features(candidate["quote"])) for candidate in candidates]
+    frequency = Counter(feature for candidate in prepared for feature in candidate["features"])
+    total = max(1, len(prepared))
+    for candidate in prepared:
+        candidate["weights"] = {feature: 1.0 + __import__("math").log((total + 1) / (frequency[feature] + 1))
+                                for feature in candidate["features"]}
+    return prepared
+
+
+def _paper_links(prepared: list[dict[str, Any]], text: str, limit: int = 3) -> list[dict[str, Any]]:
+    features = _features(text)
+    numbers = set(_NUMBER_RE.findall(text))
+    labels = {_norm(value).casefold() for value in _LABEL_RE.findall(text)}
+    normalized_text = _norm(text).casefold()
+    scored = []
+    for position, candidate in enumerate(prepared):
+        quote = candidate["quote"]
+        shared = features & candidate["features"]
+        lexical = sum(candidate["weights"][feature] for feature in shared)
+        matched_numbers = numbers & set(_NUMBER_RE.findall(quote))
+        quote_labels = {_norm(value).casefold() for value in _LABEL_RE.findall(quote)}
+        matched_labels = labels & quote_labels
+        normalized_quote = _norm(quote).casefold()
+        exact = ((len(normalized_quote) >= 25 and normalized_quote in normalized_text) or
+                 (len(normalized_text) >= 25 and normalized_text in normalized_quote))
+        score = lexical + 6 * len(matched_numbers) + 12 * len(matched_labels) + (25 if exact else 0)
+        # Numeric/label-only matches are useful, but require some context unless the source text is exact.
+        if not exact and not matched_labels and lexical < 4.0:
+            continue
+        if score < 5.0:
+            continue
+        scored.append((-score, position, candidate, sorted(matched_numbers), sorted(matched_labels), exact))
+    scored.sort(key=lambda row: (row[0], row[1]))
+    selected = []
+    seen = set()
+    for negative, _, candidate, matched_numbers, matched_labels, exact in scored:
+        key = (candidate["source"]["path"], candidate["page"], candidate["quote"])
+        if key in seen:
+            continue
+        seen.add(key)
+        selected.append(dict(_evidence(candidate["source"], candidate["page"], candidate["quote"]),
+                             match_method="exact-source-text" if exact else "auditable lexical/numeric/figure-label retrieval",
+                             relevance_score=round(-negative, 3), matched_numbers=matched_numbers,
+                             matched_labels=matched_labels,
+                             verification_note="Quote and locator are exact; contextual equivalence must be reviewed by the Agent."))
+        if len(selected) >= limit:
+            break
+    return selected
+
+
+def _visual_suggestions(source_index: dict[str, Any], text: str, paper_links: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    labels = {_norm(value).casefold() for value in _LABEL_RE.findall(text)}
+    linked_pages = {(item["source"], item.get("page")) for item in paper_links}
+    terms = _features(text)
+    ranked = []
+    for source in source_index.get("sources", []):
+        if source.get("suffix") == ".pptx":
+            continue
+        for candidate in source.get("visual_candidates", []):
+            caption = candidate.get("caption", "")
+            caption_labels = {_norm(value).casefold() for value in _LABEL_RE.findall(caption)}
+            label_match = labels & caption_labels
+            shared = terms & _features(caption)
+            score = 20 * len(label_match) + len(shared)
+            if (candidate.get("source"), candidate.get("page")) in linked_pages:
+                score += 2
+            if score >= 3:
+                ranked.append(dict(candidate, match_score=score, matched_labels=sorted(label_match),
+                                   status="suggestion only; inspect the source page and caption before assigning a bbox"))
+    ranked.sort(key=lambda item: (-item["match_score"], item.get("source", ""), item.get("page", 0)))
+    return ranked[:3]
 
 
 def _pick(candidates: list[dict[str, Any]], role: str, used: set[str], count: int = 2) -> list[dict[str, Any]]:
@@ -143,12 +231,16 @@ def _infer_role(position: int, count: int, text: str) -> str:
     return "background" if position == 2 else "result"
 
 
-def make_starting_pages(case_data: dict[str, Any], starting_path: str) -> dict[str, Any]:
-    """Expose every real source slide without silently rewriting its science."""
+def make_starting_pages(case_data: dict[str, Any], starting_path: str,
+                        source_index: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Expose every real source slide and link it back to original research materials when possible."""
     inspected = inspect_deck(starting_path)
     source_slides = inspected.get("slides", [])
     count = len(source_slides)
     seconds = _allocate_seconds(count, case_data.get("requested_duration"))
+    paper_candidates = [candidate for candidate in _collect_candidates(source_index or {})
+                        if candidate["source"].get("suffix") != ".pptx"]
+    prepared_paper = _prepare_paper_index(paper_candidates)
     pages = []
     for index, slide in enumerate(source_slides, 1):
         texts = [str(value) for value in slide.get("content_texts", slide.get("texts", [])) if str(value).strip()]
@@ -156,14 +248,25 @@ def make_starting_pages(case_data: dict[str, Any], starting_path: str) -> dict[s
         quote = "\n".join(texts).strip()
         original_notes = str(slide.get("notes", "") or "").strip()
         notes = original_notes or "Explain the source-bounded message, direct attention to the relevant evidence, and connect this page to the next without adding new facts."
-        evidence = [{"source": starting_path, "slide": index, "quote": quote}] if quote else []
+        deck_evidence = []
+        if quote:
+            deck_evidence.append({"source": starting_path, "slide": index, "quote": quote,
+                                  "role": "starting-deck content preservation"})
         if original_notes:
-            evidence.append({"source": starting_path, "slide": index, "quote": original_notes})
+            deck_evidence.append({"source": starting_path, "slide": index, "quote": original_notes,
+                                  "role": "starting-deck native-notes preservation"})
+        paper_links = _paper_links(prepared_paper, "\n".join(texts + ([original_notes] if original_notes else [])))
+        suggestions = _visual_suggestions(source_index or {}, "\n".join(texts), paper_links)
+        evidence = paper_links + deck_evidence
         pages.append({
             "id": "p%02d" % index, "source_slide": index, "content_mode": "keep",
             "role": _infer_role(index, count, " ".join(texts)), "title": title,
             "body": texts[1:], "claim": title, "notes": notes, "seconds": seconds[index - 1],
             "evidence": evidence,
+            "source_mapping": {"status": "linked_to_research_material" if paper_links else "starting_deck_only",
+                               "paper_evidence_count": len(paper_links),
+                               "method": "Exact quotes returned by auditable lexical/numeric/figure-label retrieval; relevance remains subject to Agent context review."},
+            "visual_suggestions": suggestions,
         })
     return {"case_id": case_data["case_id"], "slide_count": count,
             "requested_slide_count": case_data.get("requested_slide_count"),
@@ -171,7 +274,10 @@ def make_starting_pages(case_data: dict[str, Any], starting_path: str) -> dict[s
             "language": str(case_data["case"].get("language") or case_data["case"].get("output_language") or "source"),
             "audience": str(case_data["case"].get("audience") or case_data["case"].get("target_audience") or "as specified in task.md"),
             "edit_operations": infer_operations(case_data.get("task_text", "")),
-            "curation": {"status": "starting-deck", "instruction": "For text changes set content_mode=edit; use slots for exact target placeholder indices. Keep unchanged science with content_mode=keep."},
+            "paper_linkage": {"linked_pages": sum(bool(page["evidence"] and page["source_mapping"]["paper_evidence_count"]) for page in pages),
+                              "starting_deck_only_pages": [index for index, page in enumerate(pages, 1) if not page["source_mapping"]["paper_evidence_count"]],
+                              "candidate_sentences": len(paper_candidates)},
+            "curation": {"status": "starting-deck", "instruction": "Verify each research-material link in context and replace weak lexical matches. For text changes set content_mode=edit; use slots for exact target placeholder indices. Keep unchanged science with content_mode=keep. visual_suggestions are not approved crops."},
             "pages": pages}
 
 

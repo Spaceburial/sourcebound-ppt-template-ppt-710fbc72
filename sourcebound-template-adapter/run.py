@@ -18,11 +18,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from lib.adapt import adapt_deck
-from lib.caseio import choose_presentations, load_case, read_json, write_json
+from lib.caseio import choose_presentations, expected_type, load_case, read_json, write_json
 from lib.content import (ROLE_KEYWORDS, _collect_candidates, make_auto_pages, make_starting_pages,
                          normalize_pages, outline_from_pages)
 from lib.evidence import verify_page_evidence
 from lib.exporter import export_deck
+from lib.independent import run_independent_audit
 from lib.ooxml import inspect_deck
 from lib.result import initial_result, write_result
 from lib.sources import extract_materials, probe_environment, resolve_visual
@@ -114,7 +115,7 @@ def _prepare(case_data: dict[str, Any], case_path: Path, out: Path, work: Path) 
         try:
             starting_inspection = inspect_deck(starting_path)
             starting_inspection.update({"status": "ok", "path": starting_path, "sha256": _sha256(starting_path)})
-            auto_document = make_starting_pages(case_data, starting_path)
+            auto_document = make_starting_pages(case_data, starting_path, source_index)
             starting_inspection["editable_pages"] = auto_document["pages"]
             starting_inspection["edit_guidance"] = "Keep unchanged science with content_mode=keep. For final title/body changes set content_mode=edit; slots maps target placeholder idx to replacement paragraph text. Choose target layouts by id, name, part, global index, or [master_index,layout_index]."
         except Exception as exc:
@@ -252,7 +253,7 @@ def _build(case_data: dict[str, Any], out: Path, work: Path, pages_path: str | N
     return result
 
 
-def _review(case_data: dict[str, Any], out: Path, note: str | None, issues: list[str], started: float) -> dict[str, Any]:
+def _review(case_data: dict[str, Any], out: Path, work: Path, note: str | None, issues: list[str], started: float) -> dict[str, Any]:
     result = read_json(out / "result.json", None)
     export = read_json(out / "export_report.json", {})
     deck = out / "deck.pptx"
@@ -277,11 +278,70 @@ def _review(case_data: dict[str, Any], out: Path, note: str | None, issues: list
     if not found:
         checks.append({"check": "agent opened every final rendered page", "result": review["status"],
                        "detail": review, "critical": True})
-    critical = [item for item in checks if item.get("result") == "fail" and item.get("critical", True)]
+    checks = [item for item in checks if item.get("check") != "independent fresh-source and rerender audit"]
+    for field in case_data.get("contract_fields", []):
+        folded = field.casefold().replace("-", "_")
+        if "independent" in folded and "audit" in folded:
+            schema = case_data.get("contract_schemas", {}).get(field)
+            result[field] = "independent_audit.json" if expected_type(schema) == "string" else {"status": "pending", "reason": "Independent audit is executing"}
+    write_result(out, result)
+    audit = {"status": "fail", "critical_failures": ["Independent audit did not complete"]}
+    try:
+        brief = read_json(work / "brief.json", {})
+        template_path = brief.get("template")
+        if not template_path:
+            template_path, _ = choose_presentations(case_data.get("materials", []), case_data.get("task_text", ""))
+        audit = run_independent_audit(case_data, out, work, template_path)
+        checks.append({"check": "independent fresh-source and rerender audit",
+                       "result": "pass" if audit.get("status") == "pass" else "fail",
+                       "detail": {"status": audit.get("status"), "critical_failures": audit.get("critical_failures", []),
+                                  "report": "independent_audit.json"}, "critical": True})
+        if "independent_audit" in set(case_data.get("contract_fields", [])):
+            schema = case_data.get("contract_schemas", {}).get("independent_audit")
+            result["independent_audit"] = "independent_audit.json" if expected_type(schema) == "string" else audit
+        else:
+            result["independent_audit"] = "independent_audit.json"
+        result.setdefault("artifact", {})["independent_audit"] = "independent_audit.json"
+    except Exception as exc:
+        checks.append({"check": "independent fresh-source and rerender audit", "result": "fail",
+                       "detail": str(exc), "critical": True})
     result["verification"] = checks
     result["review_record"] = review
     if "visual_review" not in set(case_data.get("contract_fields", [])):
         result["visual_review"] = review
+    for field in case_data.get("contract_fields", []):
+        folded = field.casefold().replace("-", "_")
+        if folded in ("status", "case_status", "completion_status"):
+            result[field] = result["case_status"]
+        elif "independent" in folded and "audit" in folded:
+            schema = case_data.get("contract_schemas", {}).get(field)
+            result[field] = "independent_audit.json" if expected_type(schema) == "string" else audit
+        elif "visual" in folded and "review" in folded:
+            result[field] = "visual_review.json" if isinstance(result.get(field), str) else review
+        elif any(word in folded for word in ("verification", "validation", "checks")):
+            result[field] = "verification.json" if isinstance(result.get(field), str) else checks
+    required_missing = [field for field in case_data.get("required_fields", []) if result.get(field) in (None, "", [], {})]
+    retained_missing = []
+    for item in result.get("missing_information", []):
+        is_contract_item = isinstance(item, dict) and str(item.get("reason", "")).startswith("Required output_contract field")
+        if is_contract_item and item.get("field") not in required_missing:
+            continue
+        retained_missing.append(item)
+    recorded_missing = {item.get("field") for item in retained_missing if isinstance(item, dict) and str(item.get("reason", "")).startswith("Required output_contract field")}
+    for field in required_missing:
+        if field not in recorded_missing:
+            retained_missing.append({"field": field, "reason": "Required output_contract field has no verified value after review"})
+    result["missing_information"] = retained_missing
+    contract_check_found = False
+    for item in checks:
+        if item.get("check") == "output_contract required fields":
+            item.update({"result": "fail" if required_missing else "pass",
+                         "detail": required_missing or "Every required key has a non-empty value after review", "critical": True})
+            contract_check_found = True
+    if not contract_check_found:
+        checks.append({"check": "output_contract required fields", "result": "fail" if required_missing else "pass",
+                       "detail": required_missing or "Every required key has a non-empty value after review", "critical": True})
+    critical = [item for item in checks if item.get("result") == "fail" and item.get("critical", True)]
     result["summary"] = {"checks_passed": sum(item.get("result") == "pass" for item in checks),
                          "checks_failed": sum(item.get("result") == "fail" for item in checks),
                          "critical_failures": [item.get("check") for item in critical]}
@@ -290,13 +350,8 @@ def _review(case_data: dict[str, Any], out: Path, note: str | None, issues: list
     else:
         result["case_status"] = "complete"
     for field in case_data.get("contract_fields", []):
-        folded = field.casefold().replace("-", "_")
-        if folded in ("status", "case_status", "completion_status"):
+        if field.casefold().replace("-", "_") in ("status", "case_status", "completion_status"):
             result[field] = result["case_status"]
-        elif "visual" in folded and "review" in folded:
-            result[field] = "visual_review.json" if isinstance(result.get(field), str) else review
-        elif any(word in folded for word in ("verification", "validation", "checks")):
-            result[field] = "verification.json" if isinstance(result.get(field), str) else checks
     result.setdefault("run", {})["review_seconds"] = round(time.monotonic() - started, 3)
     result["run"]["reviewed_deck_sha256"] = current_hash
     write_json(out / "verification.json", {"checks": checks, "summary": result["summary"]})
@@ -330,7 +385,7 @@ def main() -> int:
             prepared = _prepare(case_data, Path(args.case).resolve(), out, work)
             result = read_json(out / "result.json", {})
         elif args.command == "review":
-            result = _review(case_data, out, args.review_note, args.issues, started)
+            result = _review(case_data, out, work, args.review_note, args.issues, started)
         elif args.command == "build":
             result = _build(case_data, out, work, args.pages, None, started)
         else:

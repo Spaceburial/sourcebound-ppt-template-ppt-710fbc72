@@ -33,7 +33,7 @@ def run_command(command: list[str], timeout: int = 60) -> dict[str, Any]:
 
 
 def probe_environment(out_dir: str | Path) -> dict[str, Any]:
-    commands = ["libreoffice", "soffice", "pdftotext", "pdfinfo", "pdftoppm", "pdffonts", "pdfimages", "fc-list", "tesseract"]
+    commands = ["libreoffice", "soffice", "pdftotext", "pdfinfo", "pdftoppm", "pdftohtml", "pdffonts", "pdfimages", "fc-list", "tesseract"]
     modules = ["pptx", "PIL", "fontTools", "fitz", "pymupdf", "cairosvg", "lxml", "yaml", "matplotlib"]
     report: dict[str, Any] = {
         "python": os.sys.version.split()[0],
@@ -42,6 +42,13 @@ def probe_environment(out_dir: str | Path) -> dict[str, Any]:
         "modules": {name: bool(importlib.util.find_spec(name)) for name in modules},
         "fonts": [], "notes": ["Core PPTX reading/writing uses only the Python standard library."],
     }
+    versions = {}
+    for name in ("libreoffice", "pdftotext", "pdftoppm", "pdffonts"):
+        executable = shutil.which(name)
+        if executable:
+            result = run_command([executable, "--version"] if name == "libreoffice" else [executable, "-v"], timeout=10)
+            versions[name] = (result["stdout"] or result["stderr"]).strip().splitlines()[0:2]
+    report["versions"] = versions
     if shutil.which("fc-list"):
         result = run_command(["fc-list", ":lang=zh", "family"], timeout=15)
         if result["returncode"] == 0:

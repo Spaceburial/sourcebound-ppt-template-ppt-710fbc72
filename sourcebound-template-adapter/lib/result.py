@@ -88,6 +88,8 @@ def contract_value(field: str, schema: Any, context: dict[str, Any]) -> Any:
             return "pages.json"
         value = [{"slide": index, "notes": page.get("notes", "")} for index, page in enumerate(pages, 1)]
         return _coerce(value, schema, field)
+    if "independent" in folded and "audit" in folded:
+        return "independent_audit.json" if _wants_path(field, schema) else context.get("independent_audit", {})
     if "visual" in folded and "review" in folded:
         return "visual_review.json" if _wants_path(field, schema) else context.get("visual_review", {})
     if "run_log" in folded or "execution_metrics" in folded:

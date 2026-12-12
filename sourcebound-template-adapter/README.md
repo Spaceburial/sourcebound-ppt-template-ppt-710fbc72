@@ -4,7 +4,7 @@ A reusable Skill for applying a real academic PPTX template/master to a paper or
 
 ## Runtime
 
-Python 3.10+; the PPTX reader/writer and adaptation layer use only the standard library. Poppler (`pdftotext`, `pdfinfo`, `pdftoppm`, `pdffonts`) supports source extraction and render audits. LibreOffice/`soffice` produces the real PDF. `fc-list` adds font discovery. Missing tools are reported in `probe.json`; the package never installs software or calls external APIs during a case.
+Python 3.10+; the PPTX reader/writer and adaptation layer use only the standard library. Poppler (`pdftotext`, `pdfinfo`, `pdftoppm`, `pdftohtml`, `pdffonts`) supports source extraction and render audits. LibreOffice/`soffice` produces the real PDF. `fc-list` adds font discovery. Optional Pillow enables decoded-pixel comparison during independent rerender; without it the audit explicitly limits itself to visible text and geometry. Missing tools and available versions are reported in `probe.json`; the package never installs software or calls external APIs during a case.
 
 ## Invocation
 
@@ -20,6 +20,14 @@ python3 "$S/run.py" review --case /input/case.json --out /app/output --work /app
 
 `python3 run.py --case case.json --out output` runs the conservative automatic fallback and leaves an honest incomplete result pending curation/review. Each invocation handles exactly one case.
 
+A third party can rerun the recomputed audit without rebuilding the deck:
+
+```bash
+python3 audit.py --case /input/case.json --out /app/output --template /input/template.pptx
+```
+
+The standalone command exits nonzero on a critical failure and writes `independent_audit.json`. It requires the original case materials and rendering tools; it does not turn a failed visual review into a pass.
+
 ## Adaptation method
 
 The target template is the OPC package base. Its master, layout and theme parts are never rewritten. For each starting slide, the importer copies the editable slide tree and related media/charts/objects into newly allocated parts, preserving relationship IDs and payload hashes. The slide-layout relationship is rebound to a selected target layout. Source placeholders are mapped by type/index; mapped title/body geometry and direct theme overrides are removed so inheritance is real. Pictures and unmapped object groups use uniform contain scaling. Notes are native notesSlide parts linked to the target notes master.
@@ -30,13 +38,15 @@ Text fitting disables AutoFit, uses deterministic Unicode/font-size estimates, a
 
 ## Evidence and status
 
-`pages.json` is the sole final content model. Each page binds verbatim source quotes to a physical page/slide/row/field; numeric tokens in visible text and notes must occur in matched same-page evidence. `keep` mode checks that source scientific text is unchanged; `edit` mode applies final title/body or exact placeholder `slots`. Native speaker notes are mandatory.
+`pages.json` is the sole final content model. Each page binds verbatim source quotes to a physical page/slide/row/field; numeric tokens in visible text and notes must occur in matched same-page evidence. For starting decks, preparation also retrieves exact original-material sentences using recorded lexical, numeric and figure-label features. These are context-review candidates, not automatic proof of semantic equivalence; unlinked pages remain `starting_deck_only`. Figure suggestions likewise require source-page inspection before any crop is assigned. `keep` mode checks that source scientific text is unchanged; `edit` mode applies final title/body or exact placeholder `slots`. Native speaker notes are mandatory.
 
 `result.json` mirrors all organizer `output_contract` keys at root, includes `case_id`, separates `parse.status` from `case_status`, and lists evidence, verification, input provenance, changes, uncertainty and missing information. A build remains incomplete until the Agent opens every final rendered page and runs `review` against the same deck/export SHA-256.
 
+Review then runs an independent audit: it re-extracts the actual sources, rechecks evidence and OOXML relationships/hashes without relying on `build_report.json`, rerenders the current PPTX in a separate work directory, and compares PDF visible text plus decoded PNG pixels when Pillow is available. PDF bytes may differ because of metadata; the audit compares page content rather than requiring identical PDF hashes. Any critical failure keeps the case incomplete.
+
 ## Main outputs
 
-`deck.pptx`, `deck.pdf`, `page-XX.png`, `pages.json`, `outline.json`, `evidence.json`, `template.json`, `layout_map.json`, `template_integrity.json`, `geometry_report.json`, `content_diff.json`, `preservation.json`, `page_report.json`, `page_gold.json`, `citation_audit.json`, `export_report.json`, `visual_review.json`, `verification.json`, `probe.json`, `run_log.json` and `result.json`.
+`deck.pptx`, `deck.pdf`, `page-XX.png`, `pages.json`, `outline.json`, `evidence.json`, `template.json`, `layout_map.json`, `template_integrity.json`, `geometry_report.json`, `content_diff.json`, `preservation.json`, `page_report.json`, `page_gold.json`, `citation_audit.json`, `export_report.json`, `visual_review.json`, `independent_audit.json`, `verification.json`, `probe.json`, `run_log.json` and `result.json`.
 
 ## Limits
 
