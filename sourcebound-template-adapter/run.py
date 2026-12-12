@@ -21,6 +21,7 @@ from lib.adapt import adapt_deck
 from lib.caseio import choose_presentations, expected_type, load_case, read_json, write_json
 from lib.content import (ROLE_KEYWORDS, _collect_candidates, make_auto_pages, make_starting_pages,
                          normalize_pages, outline_from_pages)
+from lib.comparison import write_comparison
 from lib.evidence import verify_page_evidence
 from lib.exporter import export_deck
 from lib.independent import run_independent_audit
@@ -210,6 +211,13 @@ def _build(case_data: dict[str, Any], out: Path, work: Path, pages_path: str | N
                                    "detail": {"slides": len(build.get("slides", [])), "bytes": deck_path.stat().st_size}}]
     write_result(out, checkpoint)
     export = export_deck(deck_path, out)
+    if prepared.get("starting") and prepared.get("template"):
+        try:
+            write_comparison(out / "comparison.json", prepared["starting"], deck_path, prepared["template"],
+                             case_data.get("requested_slide_count"), document)
+        except Exception as exc:
+            write_json(out / "comparison.json", {"status": "failed", "error": str(exc),
+                                                 "scope": "Optional mechanical comparison failed; the adapted deck remains available for verification."})
     evidence, evidence_checks = verify_page_evidence(document, source_index)
     write_json(out / "evidence.json", evidence)
     if not prepared.get("template") and build.get("template_base") and Path(build["template_base"]).is_file():
@@ -221,11 +229,17 @@ def _build(case_data: dict[str, Any], out: Path, work: Path, pages_path: str | N
                    "change": "source slide %s → target layout %s" % (item.get("source_slide") or "new", item.get("layout")),
                    "reason": "preserve editable scientific content while applying the organizer master/layout/placeholder structure"}
                   for item in build.get("slides", [])]
+    if document.get("count_reconciliation"):
+        change_log.append({"file": "pages.json", "change": "fixed-count source-page reconciliation",
+                           "reason": "Meet the requested slide count while exposing source selection and expansion evidence",
+                           "details": document["count_reconciliation"]})
     change_log.append({"file": "result.json", "change": "contract, evidence, rendering and verification records synchronized",
                        "reason": "final status is derived from executed checks"})
     uncertainty = ["Text fit uses deterministic Unicode/font-size estimates; the final rendered-page review is authoritative.",
                    "LibreOffice rendering can differ from desktop PowerPoint; PDF/PNG and native PPTX records are both retained.",
                    "Source media/chart payloads are hash-preserved, but animations, SmartArt behavior and third-party embedded-object semantics may require native Office inspection."]
+    if document.get("count_reconciliation"):
+        uncertainty.append("Automatic fixed-count reconciliation is a draft selection; omitted and added source pages are recorded and require Agent narrative review.")
     if document.get("curation", {}).get("status") == "fallback":
         uncertainty.append("Conservative fallback draft: generic role titles/source-extract bullets require Agent curation for final scientific narrative quality.")
     if any(source.get("ocr_recommended") for source in source_index.get("sources", [])):
@@ -346,7 +360,10 @@ def _review(case_data: dict[str, Any], out: Path, work: Path, note: str | None, 
                          "checks_failed": sum(item.get("result") == "fail" for item in checks),
                          "critical_failures": [item.get("check") for item in critical]}
     if critical or result.get("missing_information"):
-        result["case_status"] = "blocked" if result.get("parse", {}).get("status") == "failed" else "incomplete"
+        input_blocking = any(isinstance(item, dict) and str(item.get("field", "")).startswith(
+            ("case", "output_contract", "materials", "task.md", "source:", "starting_deck", "template"))
+            for item in result.get("missing_information", []))
+        result["case_status"] = "blocked" if (result.get("parse", {}).get("status") == "failed" or required_missing or input_blocking) else "incomplete"
     else:
         result["case_status"] = "complete"
     for field in case_data.get("contract_fields", []):

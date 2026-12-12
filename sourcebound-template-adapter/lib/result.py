@@ -50,11 +50,13 @@ def contract_value(field: str, schema: Any, context: dict[str, Any]) -> Any:
         return "deck.pptx"
     if "pdf" in folded:
         return artifacts.get("pdf") or ""
-    if any(word in folded for word in ("preview", "previews", "png", "renders", "rendered_pages")):
+    if any(word in folded for word in ("preview", "previews", "png", "renders", "rendered_pages")) or folded in ("page_images", "slide_images", "rendered_images", "preview_images"):
         value: Any = artifacts.get("previews", [])
         return _coerce(value, schema, field)
     if "citation" in folded and any(word in folded for word in ("audit", "check", "validation")):
         return "citation_audit.json" if _wants_path(field, schema) else context.get("citation_audit", {})
+    if "claim" in folded and "evidence" in folded:
+        return "claim_evidence.json" if _wants_path(field, schema) else context.get("claim_evidence", {})
     if "evidence" in folded or "citation" in folded or "source_mapping" in folded:
         return "evidence.json" if _wants_path(field, schema) else context.get("evidence", [])
     if any(word in folded for word in ("untouched_slides_preserved", "master_xml_preserved", "surgical_integrity", "preservation_report")):
@@ -94,6 +96,8 @@ def contract_value(field: str, schema: Any, context: dict[str, Any]) -> Any:
         return "visual_review.json" if _wants_path(field, schema) else context.get("visual_review", {})
     if "run_log" in folded or "execution_metrics" in folded:
         return "run_log.json" if _wants_path(field, schema) else context.get("run_log", {})
+    if "comparison" in folded or "before_after" in folded:
+        return "comparison.json" if _wants_path(field, schema) else context.get("comparison", {})
     if "diff" in folded:
         return "content_diff.json" if _wants_path(field, schema) else context.get("content_diff", {})
     if "change" in folded or "version" in folded or "revision" in folded:

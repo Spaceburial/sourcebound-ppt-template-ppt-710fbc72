@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Mapping
 
-from .caseio import write_json
+from .caseio import read_json, write_json
 from .content import outline_from_pages
 from .evidence import norm
 from .ooxml import inspect_deck
@@ -267,6 +267,22 @@ def verify_and_write(case_data: dict[str, Any], out_dir: str | Path, document: d
            {"requested_seconds": duration, "allocated_seconds": actual_seconds, "source": case_data.get("duration_source")})
     _check(checks, "minimum evidence coverage", len(evidence) >= min(5, len(pages)),
            {"evidence_items": len(evidence), "required_minimum": min(5, len(pages))})
+    source_review = [{"page": index, "id": page.get("id"), "role": page.get("role"),
+                      "unresolved_roles": page.get("unresolved_roles", [])}
+                     for index, page in enumerate(pages, 1) if page.get("needs_source_review")]
+    _check(checks, "no unresolved source-content review flags", not source_review, source_review)
+    for item in source_review:
+        if not any(existing.get("field") == "source_review:" + str(item["id"]) for existing in missing):
+            missing.append({"field": "source_review:" + str(item["id"]),
+                            "reason": "The fallback could not select all required source-supported roles; direct source review is required."})
+    claim_rows = [{"page": index, "id": page.get("id"), "claims": page.get("claim_evidence", [])}
+                  for index, page in enumerate(pages, 1)]
+    claim_count = sum(len(row["claims"]) for row in claim_rows)
+    linked_claims = sum(claim.get("status") == "candidate_links" for row in claim_rows for claim in row["claims"])
+    _check(checks, "claim-level candidate evidence map generated", bool(claim_rows),
+           {"claims": claim_count, "candidate_linked_claims": linked_claims,
+            "page_level_only_claims": claim_count - linked_claims,
+            "scope": "Candidate links expose evidence granularity; they do not replace contextual scientific review."}, critical=False)
     notes_ok = all(str(page.get("notes", "")).strip() for page in pages)
     _check(checks, "speaker notes on every slide", notes_ok, "Nonempty native notes required on every page")
     notes_distinct = all(norm(" ".join(page.get("body", []))) != norm(page.get("notes")) for page in pages)
@@ -420,29 +436,37 @@ def verify_and_write(case_data: dict[str, Any], out_dir: str | Path, document: d
                             "claim": page.get("claim"), "title": page.get("title"), "body": page.get("body", []),
                             "notes": page.get("notes"), "seconds": page.get("seconds", 0),
                             "evidence": [item for item in evidence if item.get("slide") == number],
+                            "claim_evidence": page.get("claim_evidence", []),
                             "layout": build_slide.get("layout"), "layout_part": build_slide.get("layout_part"),
                             "placeholders": build_slide.get("placeholders", []), "text_fit": build_slide.get("text_fit", []),
                             "geometry": geometry, "preview": preview, "verification": related,
                             "layout_fallbacks": build_slide.get("layout_fallbacks", [])})
     write_json(out / "page_report.json", {"case_id": case_data["case_id"], "pages": page_report})
+    claim_report = {"case_id": case_data["case_id"], "scope": "Candidate claim-to-evidence indices; contextual equivalence remains subject to Agent review.",
+                    "claims": claim_count, "candidate_linked_claims": linked_claims,
+                    "page_level_only_claims": claim_count - linked_claims, "pages": claim_rows}
+    write_json(out / "claim_evidence.json", claim_report)
     write_json(out / "page_gold.json", {"case_id": case_data["case_id"], "deck_sha256": hashlib.sha256(deck.read_bytes()).hexdigest() if deck.is_file() else None,
                                        "source_materials": [{"path": item.get("path"), "sha256": item.get("sha256")} for item in source_index.get("sources", [])],
                                        "pages": page_report})
     write_json(out / "change_log.json", change_log)
+    comparison = read_json(out / "comparison.json", {})
     artifacts = {"editable_source": deck.name, "exports": [name for name in [export.get("pdf")] if name],
                  "preview": previews[0]["file"] if previews else None,
                  "previews": [item["file"] for item in previews], "pdf": export.get("pdf"),
                  "pages": "pages.json", "outline": "outline.json", "evidence": "evidence.json",
                  "template": "template.json", "layout_map": "layout_map.json", "geometry": "geometry_report.json",
                  "page_report": "page_report.json", "page_gold": "page_gold.json", "preservation": "preservation.json",
-                 "citation_audit": "citation_audit.json", "content_diff": "content_diff.json",
+                 "citation_audit": "citation_audit.json", "content_diff": "content_diff.json", "claim_evidence": "claim_evidence.json",
                  "source_index": "source_index.json", "run_log": "run_log.json", "visual_review": "visual_review.json"}
+    if comparison:
+        artifacts["comparison"] = "comparison.json"
     context = {"artifacts": artifacts, "document": document, "evidence": evidence,
                "outline": outline_from_pages(document), "layout_map": layout_map,
                "template": {"inspection": layout_map_for_output(template_info), "integrity": preservation_detail},
                "geometry": geometry_report, "page_report": page_report, "preservation": build.get("preservation", []),
                "citation_audit": citations, "verification": checks, "missing_information": missing,
-               "content_diff": content_diff,
+               "content_diff": content_diff, "claim_evidence": claim_report, "comparison": comparison,
                "visual_review": review_detail if isinstance(review_detail, dict) else {"status": "pending", "detail": review_detail},
                "render": {"pdf": export.get("pdf"), "page_count": export.get("page_count"),
                           "previews": [item["file"] for item in previews], "deck_sha256": export.get("deck_sha256")},
@@ -458,6 +482,8 @@ def verify_and_write(case_data: dict[str, Any], out_dir: str | Path, document: d
     contract_fields = set(case_data.get("contract_fields", []))
     if "template_integrity" not in contract_fields:
         result["template_integrity"] = preservation_detail
+    if comparison and "comparison" not in contract_fields:
+        result["comparison"] = "comparison.json"
     if "geometry_report" not in contract_fields:
         result["geometry_report"] = geometry_report
     render_detail = {"pdf": export.get("pdf"), "page_count": export.get("page_count"),
@@ -468,7 +494,7 @@ def verify_and_write(case_data: dict[str, Any], out_dir: str | Path, document: d
     if "visual_review" not in contract_fields:
         result["visual_review"] = review_detail
     critical_failures = [item for item in checks if item.get("result") == "fail" and item.get("critical", True)]
-    input_blocking = [item for item in missing if str(item.get("field", "")).startswith(("case", "output_contract", "materials", "task.md", "source:"))]
+    input_blocking = [item for item in missing if str(item.get("field", "")).startswith(("case", "output_contract", "materials", "task.md", "source:", "starting_deck", "template"))]
     if critical_failures or result.get("missing_information"):
         status = "blocked" if contract_missing or input_blocking or case_data["parse"]["status"] == "failed" else "incomplete"
     else:

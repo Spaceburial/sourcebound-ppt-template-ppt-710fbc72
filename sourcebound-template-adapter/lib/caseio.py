@@ -168,9 +168,10 @@ def choose_presentations(materials: list[dict[str, Any]], task_text: str = "") -
         escaped = re.escape(item["name"])
         match = re.search(r"[^。\n]{0,100}" + escaped + r"[^。\n]{0,100}", task_text, re.IGNORECASE)
         context = match.group(0).casefold() if match else ""
-        if any(word in context for word in ("target template", "apply", "template", "模板", "母版")):
+        file_label = (item.get("origin", "") + " " + item["name"]).casefold()
+        if any(word in context for word in ("target template", "apply", "template", "模板", "母版")) and not any(word in file_label for word in ("starting", "source_deck", "起始")):
             template = item["path"] if template is None else template
-        if any(word in context for word in ("starting deck", "existing deck", "source deck", "起始稿", "原始演示")):
+        if any(word in context for word in ("starting deck", "existing deck", "source deck", "起始稿", "原始演示")) and not any(word in file_label for word in ("target_template", "template", "master", "模板", "母版")):
             starting = item["path"] if starting is None else starting
     if len(decks) >= 2:
         if template is None:
@@ -179,10 +180,17 @@ def choose_presentations(materials: list[dict[str, Any]], task_text: str = "") -
             starting = next((item["path"] for item in decks if item["path"] != template), None)
     elif decks:
         only = decks[0]
-        only_label = (only.get("origin", "") + " " + only["name"] + " " + task_text).casefold()
-        template = template or only["path"]
-        if starting is None and any(word in only_label for word in ("starting", "existing", "adapt", "reformat", "起始", "现有", "适配", "迁移", "改造")):
-            starting = only["path"]
+        file_label = (only.get("origin", "") + " " + only["name"]).casefold()
+        if template == starting and template is not None:
+            if any(word in file_label for word in ("target_template", "template", "master", "模板", "母版")):
+                starting = None
+            elif any(word in file_label for word in ("starting", "source_deck", "起始")):
+                template = None
+            else:
+                # Avoid silently treating one ambiguous file as both roles.
+                starting = None
+        elif template is None and starting is None:
+            template = only["path"]
     return template, starting
 
 
@@ -264,6 +272,16 @@ def load_case(path: str | Path) -> dict[str, Any]:
         result["missing_information"].append({"field": "task.md", "reason": "No task.md beside case.json or under /input"})
         result["parse"]["status"] = "partial"
     materials = discover_materials(case, case_path)
+    available_decks = {item["name"].casefold() for item in materials if item.get("suffix") == ".pptx"}
+    for match in re.finditer(r"[^\s,;，；。]+?\.pptx", task_text, re.IGNORECASE):
+        name = Path(match.group(0)).name
+        context = task_text[max(0, match.start() - 100):match.end() + 100].casefold()
+        starting_reference = (any(word in context for word in ("starting deck", "existing deck", "source deck", "起始稿", "原始演示")) or
+                              bool(re.search(r"(?:starting|source)[_-]?deck", name, re.IGNORECASE)) or any(word in name for word in ("起始稿", "原始演示")))
+        if starting_reference and name.casefold() not in available_decks:
+            result["missing_information"].append({"field": "starting_deck:" + name,
+                                                  "reason": "Task explicitly references this starting deck, but it is not present in the input materials"})
+            result["parse"]["status"] = "partial"
     scientific = [item for item in materials if item["name"] != "task.md"]
     if not scientific:
         result["missing_information"].append({"field": "materials", "reason": "No readable source PDF, PPTX, Markdown, text, CSV, or JSON material was found"})

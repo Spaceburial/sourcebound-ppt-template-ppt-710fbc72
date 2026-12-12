@@ -71,7 +71,10 @@ def verify_page_evidence(document: dict[str, Any], source_index: dict[str, Any])
             checks.append({"check": "slide %d evidence present" % slide_number, "result": "fail", "detail": "Add at least one exact source quote and locator"})
         for item_number, item in enumerate(evidence, 1):
             record = dict(item) if isinstance(item, dict) else {"quote": str(item)}
+            source_slide_locator = record.get("slide")
             record.update({"slide": slide_number, "page_id": page.get("id"), "claim": page.get("claim", page.get("title", ""))})
+            if source_slide_locator is not None:
+                record["source_slide"] = source_slide_locator
             source = _source_entry(record.get("source"), sources)
             quote = norm(record.get("quote"))
             if not quote:
@@ -86,13 +89,13 @@ def verify_page_evidence(document: dict[str, Any], source_index: dict[str, Any])
                 if source["id"] not in cache:
                     cache[source["id"]] = _pages(source)
                 source_pages = cache[source["id"]]
-                locator = record.get("page", record.get("slide", record.get("row", record.get("field"))))
+                locator = record.get("page", record.get("source_slide", record.get("row", record.get("field"))))
                 if locator is None:
                     record["match"] = False
                     page_failures.append("evidence %d lacks page/slide/row/field" % item_number)
                 else:
                     try:
-                        page_number = int(record.get("page", record.get("slide", 1)))
+                        page_number = int(record.get("page", record.get("source_slide", 1)))
                     except (TypeError, ValueError):
                         page_number = -1
                     haystack = norm(source_pages.get(page_number, "")) if source_pages else ""

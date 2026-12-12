@@ -22,6 +22,6 @@ python3 run.py review --case <tmp>/input/case.json --out <tmp>/output --work <tm
   --review-note "Opened every synthetic example page and native notes; no unresolved issue"
 ```
 
-Review also performs a fresh-source and independent-rerender audit. To rerun that audit without rebuilding, use `python3 audit.py --case <tmp>/input/case.json --out <tmp>/output`; the template is rediscovered from the case, and a nonzero exit identifies a critical failure.
+Review also performs a fresh-source and independent-rerender audit. To rerun that audit without rebuilding, use `python3 audit.py --case <tmp>/input/case.json --out <tmp>/output`; the template is rediscovered from the case, and a nonzero exit identifies a critical failure. Build also emits `claim_evidence.json` and a mechanical starting-deck `comparison.json`; the latter is not a scientific-quality or benchmark score.
 
 The six-page source and all numeric values are synthetic interface fixtures. No output from this example belongs in the submitted Skill directory.

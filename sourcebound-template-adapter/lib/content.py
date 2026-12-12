@@ -47,6 +47,24 @@ def _sentences(page_text: str) -> list[str]:
     return lines
 
 
+def _section_role(line: str) -> str | None:
+    clean = _norm(line).lstrip("# ").strip()
+    clean = re.sub(r"^(?:\d+(?:\.\d+)*[.):]?\s*)", "", clean)
+    patterns = [
+        ("question", r"(?:research\s+questions?|objectives?|aims?|hypothes[ei]s|研究问题|研究目的|研究假设)"),
+        ("background", r"(?:background|introduction|背景|引言)"),
+        ("method", r"(?:materials?\s+and\s+methods?|methods?|methodology|experimental\s+(?:design|procedure)|研究方法|方法|材料与方法)"),
+        ("result", r"(?:results?|findings|evaluation|研究结果|结果|评估结果)"),
+        ("discussion", r"(?:discussion|讨论)"),
+        ("limitation", r"(?:limitations?|limitations?\s+and\s+uncertainty|局限性|研究限制|限制与不确定性)"),
+        ("conclusion", r"(?:conclusions?|summary|结论|总结)"),
+    ]
+    for role, pattern in patterns:
+        if re.match(pattern, clean, re.IGNORECASE):
+            return role
+    return None
+
+
 def _evidence(source: dict[str, Any], page: int, quote: str) -> dict[str, Any]:
     item = {"source": source["path"], "page": page, "quote": quote}
     caption = next((value for value in source.get("captions", []) if value and value in quote), None)
@@ -67,8 +85,19 @@ def _collect_candidates(source_index: dict[str, Any]) -> list[dict[str, Any]]:
         chunks = re.split(r"^=== PAGE (\d+) ===\s*$", marked, flags=re.MULTILINE)
         for index in range(1, len(chunks) - 1, 2):
             page_number = int(chunks[index])
-            for sentence in _sentences(chunks[index + 1]):
-                candidates.append({"source": source, "page": page_number, "quote": sentence})
+            section_role = None
+            for raw_line in chunks[index + 1].splitlines():
+                if re.match(r"^\s*(?:references|acknowledg|appendix|参考文献|致谢)", raw_line, re.IGNORECASE):
+                    section_role = "references"
+                    continue
+                detected = _section_role(raw_line)
+                if detected:
+                    section_role = detected
+                if section_role == "references":
+                    continue
+                for sentence in _sentences(raw_line):
+                    candidates.append({"source": source, "page": page_number, "quote": sentence,
+                                       "section_role": section_role})
     return candidates
 
 
@@ -159,7 +188,8 @@ def _visual_suggestions(source_index: dict[str, Any], text: str, paper_links: li
     return ranked[:3]
 
 
-def _pick(candidates: list[dict[str, Any]], role: str, used: set[str], count: int = 2) -> list[dict[str, Any]]:
+def _pick(candidates: list[dict[str, Any]], role: str, used: set[str], count: int = 2,
+          require_positive: bool = False) -> list[dict[str, Any]]:
     keywords = ROLE_KEYWORDS.get(role, ())
     scored = []
     for position, candidate in enumerate(candidates):
@@ -176,8 +206,12 @@ def _pick(candidates: list[dict[str, Any]], role: str, used: set[str], count: in
                 matched = lowered_word in lowered
             if matched:
                 score += 3
-        if role == "result" and re.search(r"\d", quote) and score:
+        if candidate.get("section_role") == role:
+            score += 8
+        elif role == "question" and candidate.get("section_role") == "background":
             score += 2
+        if role == "result" and re.search(r"\d", quote) and score:
+            score += 6
         if role == "limitation" and not score:
             continue
         if score and 45 <= len(quote) <= 280:
@@ -185,7 +219,7 @@ def _pick(candidates: list[dict[str, Any]], role: str, used: set[str], count: in
         scored.append((-score, position, candidate))
     scored.sort(key=lambda row: (row[0], row[1]))
     positive = [row for row in scored if row[0] < 0]
-    pool = positive or scored
+    pool = positive if require_positive else (positive or scored)
     selected = []
     for negative_score, _, candidate in pool:
         selected.append(candidate)
@@ -231,6 +265,43 @@ def _infer_role(position: int, count: int, text: str) -> str:
     return "background" if position == 2 else "result"
 
 
+def _claim_evidence(page: dict[str, Any]) -> list[dict[str, Any]]:
+    evidence = page.get("evidence", [])
+    claims = [{"kind": "claim", "index": 0, "text": str(page.get("claim") or page.get("title") or "")}]
+    claims.extend({"kind": "bullet", "index": index, "text": text} for index, text in enumerate(page.get("body", []), 1))
+    for claim in claims:
+        text = claim["text"].strip()
+        normalized_text = _norm(text).casefold()
+        features = _features(text)
+        numbers = set(_NUMBER_RE.findall(text))
+        labels = {_norm(value).casefold() for value in _LABEL_RE.findall(text)}
+        scored = []
+        for evidence_index, item in enumerate(evidence, 1):
+            quote = str(item.get("quote", ""))
+            normalized_quote = _norm(quote).casefold()
+            shared = features & _features(quote)
+            matched_numbers = numbers & set(_NUMBER_RE.findall(quote))
+            matched_labels = labels & {_norm(value).casefold() for value in _LABEL_RE.findall(quote)}
+            exact = ((len(normalized_text) >= 12 and normalized_text in normalized_quote) or
+                     (len(normalized_quote) >= 12 and normalized_quote in normalized_text))
+            score = min(12, len(shared)) + 5 * len(matched_numbers) + 10 * len(matched_labels) + (25 if exact else 0)
+            if score >= 4:
+                scored.append((-score, evidence_index, item, exact, sorted(matched_numbers), sorted(matched_labels)))
+        scored.sort(key=lambda row: (row[0], row[1]))
+        selected = scored[:2]
+        claim["evidence_indices"] = [row[1] for row in selected]
+        claim["candidate_links"] = [{"evidence_index": row[1], "source": row[2].get("source"),
+                                     "locator": {key: row[2].get(key) for key in ("page", "slide", "row", "field") if row[2].get(key) is not None},
+                                     "match_score": round(-row[0], 3),
+                                     "method": "exact-containment" if row[3] else "lexical/numeric/figure-label",
+                                     "matched_numbers": row[4], "matched_labels": row[5]} for row in selected]
+        claim["status"] = "candidate_links" if selected else "page_level_evidence_only"
+        claim["scope_note"] = "Candidate indices assist review; lexical similarity alone does not prove semantic equivalence."
+    for position, claim in enumerate(claims, 1):
+        claim["claim_id"] = "%s.c%02d" % (page.get("id", "page"), position)
+    return claims
+
+
 def make_starting_pages(case_data: dict[str, Any], starting_path: str,
                         source_index: dict[str, Any] | None = None) -> dict[str, Any]:
     """Expose every real source slide and link it back to original research materials when possible."""
@@ -267,18 +338,190 @@ def make_starting_pages(case_data: dict[str, Any], starting_path: str,
                                "paper_evidence_count": len(paper_links),
                                "method": "Exact quotes returned by auditable lexical/numeric/figure-label retrieval; relevance remains subject to Agent context review."},
             "visual_suggestions": suggestions,
+            "source_visuals": [{"source": starting_path, "slide": index, "image": image_index}
+                               for image_index, media_part in enumerate(slide.get("images", []), 1)
+                               if not str(media_part).startswith(("http:", "https:")) and str(media_part).lower().endswith((".png", ".jpg", ".jpeg"))],
         })
-    return {"case_id": case_data["case_id"], "slide_count": count,
-            "requested_slide_count": case_data.get("requested_slide_count"),
-            "requested_duration": case_data.get("requested_duration"),
-            "language": str(case_data["case"].get("language") or case_data["case"].get("output_language") or "source"),
-            "audience": str(case_data["case"].get("audience") or case_data["case"].get("target_audience") or "as specified in task.md"),
-            "edit_operations": infer_operations(case_data.get("task_text", "")),
-            "paper_linkage": {"linked_pages": sum(bool(page["evidence"] and page["source_mapping"]["paper_evidence_count"]) for page in pages),
-                              "starting_deck_only_pages": [index for index, page in enumerate(pages, 1) if not page["source_mapping"]["paper_evidence_count"]],
-                              "candidate_sentences": len(paper_candidates)},
-            "curation": {"status": "starting-deck", "instruction": "Verify each research-material link in context and replace weak lexical matches. For text changes set content_mode=edit; use slots for exact target placeholder indices. Keep unchanged science with content_mode=keep. visual_suggestions are not approved crops."},
-            "pages": pages}
+    document = {"case_id": case_data["case_id"], "slide_count": count,
+                "requested_slide_count": case_data.get("requested_slide_count"),
+                "requested_duration": case_data.get("requested_duration"),
+                "language": str(case_data["case"].get("language") or case_data["case"].get("output_language") or "source"),
+                "audience": str(case_data["case"].get("audience") or case_data["case"].get("target_audience") or "as specified in task.md"),
+                "edit_operations": infer_operations(case_data.get("task_text", "")),
+                "paper_linkage": {"linked_pages": sum(bool(page["evidence"] and page["source_mapping"]["paper_evidence_count"]) for page in pages),
+                                  "starting_deck_only_pages": [index for index, page in enumerate(pages, 1) if not page["source_mapping"]["paper_evidence_count"]],
+                                  "candidate_sentences": len(paper_candidates)},
+                "curation": {"status": "starting-deck", "instruction": "Verify each research-material link in context and replace weak lexical matches. For text changes set content_mode=edit; use slots for exact target placeholder indices. Keep unchanged science with content_mode=keep. visual_suggestions are not approved crops."},
+                "pages": pages}
+    return _reconcile_starting_count(document, paper_candidates, source_index or {})
+
+
+def _merge_source_pages(group: list[dict[str, Any]]) -> dict[str, Any]:
+    if len(group) == 1:
+        return group[0]
+    roles = []
+    for page in group:
+        role = str(page.get("role") or "content")
+        if role not in roles:
+            roles.append(role)
+    short_titles = {"question": "Research question", "background": "Background", "method": "Methods",
+                    "result": "Results", "discussion": "Discussion", "limitation": "Limitations",
+                    "conclusion": "Conclusion"}
+    title_parts = [short_titles.get(role, group[0].get("title", role.title)) for role in roles]
+    title = " + ".join(title_parts)
+    body = []
+    for page in group:
+        page_body = list(page.get("body", []))
+        if not page_body and page.get("role") != "title":
+            page_body = [page.get("title", "")]
+        body.extend(item for item in page_body if item)
+    evidence = []
+    seen = set()
+    for page in group:
+        for item in page.get("evidence", []):
+            key = tuple(item.get(key) for key in ("source", "page", "slide", "row", "field", "quote"))
+            if key not in seen:
+                seen.add(key)
+                evidence.append(item)
+    suggestions = sorted((item for page in group for item in page.get("visual_suggestions", [])),
+                         key=lambda item: -item.get("match_score", 0))[:3]
+    paper_count = sum(page.get("source_mapping", {}).get("paper_evidence_count", 0) for page in group)
+    ordered_group = sorted(group, key=lambda page: (page.get("role") != "result", page.get("role") != "method"))
+    source_visuals = [dict(visual, caption="Source visual from slide %s: %s" % (page.get("source_slide"), page.get("title")))
+                      for page in ordered_group for visual in page.get("source_visuals", [])]
+    visual = source_visuals[0] if source_visuals else None
+    return {"role": "_".join(roles), "title": title[:180], "body": body, "claim": title[:180],
+            "notes": " ".join(dict.fromkeys(page.get("notes", "") for page in group if page.get("notes"))),
+            "content_mode": "edit", "evidence": evidence,
+            "merged_source_slides": [page.get("source_slide") for page in group if page.get("source_slide")],
+            "count_reconciliation_merge": True,
+            "needs_source_review": any(page.get("needs_source_review") for page in group),
+            "source_mapping": {"status": "linked_to_research_material" if paper_count else "starting_deck_only",
+                               "paper_evidence_count": paper_count,
+                               "method": "Merged adjacent source-page content for fixed-count compression; every original source-slide locator is retained."},
+            "visual_suggestions": suggestions,
+            "source_visuals": source_visuals, "visual": visual,
+            "native_visual_scope": ("A real source raster picture is reused with contain scaling; native charts/SmartArt are not claimed as preserved editable objects on a merged page." if visual else
+                                    "No source raster picture was selected; native charts/SmartArt are not claimed as preserved editable objects on a merged page.")}
+
+
+def _reconcile_starting_count(document: dict[str, Any], paper_candidates: list[dict[str, Any]],
+                              source_index: dict[str, Any]) -> dict[str, Any]:
+    """Reconcile only actual count mismatches; leave the successful equal-count path untouched."""
+    requested = document.get("requested_slide_count")
+    original_pages = list(document["pages"])
+    original_count = len(original_pages)
+    if not requested or int(requested) == original_count:
+        return document
+    target = max(1, min(60, int(requested)))
+    pages = list(original_pages)
+    omitted = []
+    added = []
+    merged = []
+    if target < original_count:
+        priority = {"title": 100, "conclusion": 90, "question": 85, "result": 80,
+                    "method": 75, "limitation": 70, "discussion": 55, "background": 40}
+        core_indices = []
+        for role in ("title", "question", "method", "result", "limitation", "conclusion"):
+            candidates = [index for index, page in enumerate(original_pages)
+                          if index not in core_indices and (page.get("role") == role or
+                          (role == "question" and page.get("role") == "background"))]
+            if role == "title" and 0 not in core_indices:
+                candidates = [0]
+            if role == "conclusion":
+                candidates = list(reversed(candidates))
+            if candidates:
+                core_indices.append(candidates[0])
+        core_indices.sort()
+        if target < len(core_indices):
+            core = [original_pages[index] for index in core_indices]
+            if target == 1:
+                groups = [core]
+            elif target == 2:
+                split = (len(core) + 1) // 2
+                groups = [core[:split], core[split:]]
+            else:
+                middle = core[1:-1]
+                slots = target - 2
+                groups = [[core[0]]]
+                for slot in range(slots):
+                    start = round(slot * len(middle) / slots)
+                    end = round((slot + 1) * len(middle) / slots)
+                    groups.append(middle[start:end])
+                groups.append([core[-1]])
+            pages = []
+            for group in groups:
+                if not group:
+                    continue
+                page = _merge_source_pages(group)
+                if len(group) > 1:
+                    merged.append(page)
+                pages.append(page)
+            covered = set(core_indices)
+        else:
+            selected = set(core_indices)
+            while len(selected) < target:
+                remaining = [index for index in range(original_count) if index not in selected]
+                if not remaining:
+                    break
+                selected.add(max(remaining, key=lambda index: (priority.get(str(original_pages[index].get("role")), 30), -index)))
+            pages = [original_pages[index] for index in sorted(selected)]
+            covered = selected
+        omitted = [{"source_slide": page.get("source_slide"), "title": page.get("title"),
+                    "reason": "Non-core source page omitted from the rendered draft; merged core pages and their evidence are recorded separately."}
+                   for index, page in enumerate(original_pages) if index not in covered]
+    else:
+        used = {item.get("quote") for page in pages for item in page.get("evidence", [])}
+        roles = ["result", "method", "discussion", "limitation", "background", "question"]
+        while len(pages) + len(added) < target:
+            role = roles[len(added) % len(roles)]
+            selected = _pick(paper_candidates, role, used, 1, require_positive=True)
+            if not selected:
+                selected = _pick(paper_candidates, "result", used, 1, require_positive=True)
+            if not selected:
+                break
+            item = selected[0]
+            evidence = _evidence(item["source"], item["page"], item["quote"])
+            title = ROLE_TITLES.get(role, role.replace("_", " ").title())
+            page = {"role": role, "title": title, "body": [item["quote"]], "claim": title,
+                    "notes": "Explain this source-bounded addition and its connection to the adjacent slides; revise the generic title during curation.",
+                    "content_mode": "edit", "evidence": [evidence],
+                    "source_mapping": {"status": "linked_to_research_material", "paper_evidence_count": 1,
+                                       "method": "Exact source sentence selected for fixed-count expansion; Agent must review narrative fit."},
+                    "visual_suggestions": _visual_suggestions(source_index, item["quote"], [evidence]),
+                    "count_reconciliation_addition": True}
+            added.append(page)
+        if added:
+            insert_at = next((index for index in range(len(pages) - 1, 0, -1)
+                              if pages[index].get("role") == "conclusion"), len(pages))
+            pages = pages[:insert_at] + added + pages[insert_at:]
+    seconds = _allocate_seconds(len(pages), document.get("requested_duration"))
+    for index, page in enumerate(pages, 1):
+        page["id"] = "p%02d" % index
+        page["seconds"] = seconds[index - 1]
+    document["pages"] = pages
+    document["slide_count"] = len(pages)
+    document["paper_linkage"] = {
+        "linked_pages": sum(page.get("source_mapping", {}).get("paper_evidence_count", 0) > 0 for page in pages),
+        "starting_deck_only_pages": [index for index, page in enumerate(pages, 1)
+                                     if page.get("source_slide") and not page.get("source_mapping", {}).get("paper_evidence_count")],
+        "candidate_sentences": len(paper_candidates)}
+    document["count_reconciliation"] = {
+        "status": "draft_needs_agent_review" if len(pages) == target else "unresolved_source_gap",
+        "original_slide_count": original_count, "requested_slide_count": target, "draft_slide_count": len(pages),
+        "operation": "compress" if target < original_count else "expand",
+        "selected_source_slides": [page.get("source_slide") for page in pages if page.get("source_slide")],
+        "covered_source_slides": sorted({source_slide for page in pages for source_slide in
+                                         ([page.get("source_slide")] if page.get("source_slide") else page.get("merged_source_slides", []))}),
+        "omitted_source_slides": omitted,
+        "merged_source_pages": [{"id": page.get("id"), "role": page.get("role"),
+                                 "merged_source_slides": page.get("merged_source_slides", []),
+                                 "native_visual_scope": page.get("native_visual_scope")} for page in merged],
+        "added_source_pages": [{"id": page.get("id"), "role": page.get("role"), "evidence": page.get("evidence")} for page in added],
+        "policy": "Compression preserves core narrative roles, merges adjacent source pages with separate source-slide evidence when necessary, and records native-visual limitations. Expansion uses only unused, positively role-matched exact source sentences; it never duplicates a slide to reach the count."}
+    document["curation"] = {"status": "count-reconciliation-draft",
+                            "instruction": "Review count_reconciliation before building: restore or replace selections as the task requires, preserve exact requested count/time, and verify every added source sentence in context."}
+    return document
 
 
 def make_auto_pages(case_data: dict[str, Any], source_index: dict[str, Any]) -> dict[str, Any]:
@@ -309,24 +552,42 @@ def make_auto_pages(case_data: dict[str, Any], source_index: dict[str, Any]) -> 
     else:
         roles = ["question_method_result_limitation"]
     for index, role in enumerate(roles, 2):
-        pick_role = next((part for part in role.split("_") if part in ROLE_KEYWORDS), "result")
-        selected = _pick(candidates, pick_role, used, 1)
-        if not selected:
-            selected = _pick(candidates, "result", used, 1)
-        evidence = [_evidence(item["source"], item["page"], item["quote"]) for item in selected]
-        body = [item["quote"] for item in selected]
+        role_parts = [part for part in role.split("_") if part in ROLE_KEYWORDS]
+        selected = []
+        unresolved_roles = []
+        for part in role_parts:
+            picked = _pick(candidates, part, used, 1, require_positive=True)
+            if picked:
+                selected.extend(picked)
+            else:
+                unresolved_roles.append(part)
+        if selected:
+            evidence = [_evidence(item["source"], item["page"], item["quote"]) for item in selected]
+            body = [item["quote"] for item in selected]
+        else:
+            evidence = [{"source": task_source, "page": 1, "quote": task_quote,
+                         "role": "task locator only; required source-role sentences were not automatically selected"}]
+            body = ["Source content for %s requires direct review; the fallback did not select supported role statements." % role.replace("_", " / ")]
         pages.append({
             "id": "p%02d" % index, "role": role, "title": ROLE_TITLES.get(role, role.replace("_", " / ").title()),
             "body": body, "claim": ROLE_TITLES.get(role, role.replace("_", " / ").title()),
             "notes": "Explain how this page advances the argument; distinguish source statements from interpretation. This fallback retains source wording for verification.",
             "evidence": evidence,
+            "needs_source_review": bool(unresolved_roles), "unresolved_roles": unresolved_roles,
+            "source_mapping": {"status": "direct_source_extract" if not unresolved_roles else "unresolved_" + "_".join(unresolved_roles)},
         })
-    conclusion_items = _pick(candidates, "conclusion", used, 1) or _pick(candidates, "result", used, 1)
+    conclusion_items = (_pick(candidates, "conclusion", used, 1, require_positive=True) or
+                        _pick(candidates, "result", used, 1, require_positive=True))
+    conclusion_evidence = ([_evidence(item["source"], item["page"], item["quote"]) for item in conclusion_items] if conclusion_items else
+                           [{"source": task_source, "page": 1, "quote": task_quote, "role": "task locator only; conclusion source review is required"}])
+    conclusion_body = ([item["quote"] for item in conclusion_items] if conclusion_items else
+                       ["Source conclusion requires direct review; no supported conclusion or result statement was selected."])
     pages.append({
         "id": "p%02d" % len(pages + [1]), "role": "conclusion", "title": ROLE_TITLES["conclusion"],
-        "body": [item["quote"] for item in conclusion_items], "claim": ROLE_TITLES["conclusion"],
+        "body": conclusion_body, "claim": ROLE_TITLES["conclusion"],
         "notes": "Close with conclusions explicitly supported by the cited material; state unresolved uncertainty rather than extending the findings.",
-        "evidence": [_evidence(item["source"], item["page"], item["quote"]) for item in conclusion_items],
+        "evidence": conclusion_evidence, "needs_source_review": not conclusion_items,
+        "unresolved_roles": [] if conclusion_items else ["conclusion"],
     })
     pages = pages[:count]
     seconds = _allocate_seconds(len(pages), case_data.get("requested_duration"))
@@ -334,6 +595,9 @@ def make_auto_pages(case_data: dict[str, Any], source_index: dict[str, Any]) -> 
         page["id"] = "p%02d" % index
         page["seconds"] = seconds[index - 1]
         page["content_mode"] = "edit"
+        page["visual_suggestions"] = _visual_suggestions(
+            source_index, "\n".join([page.get("title", ""), page.get("claim", "")] + page.get("body", [])),
+            page.get("evidence", []))
     return {
         "case_id": case_data["case_id"], "slide_count": len(pages),
         "requested_slide_count": case_data.get("requested_slide_count"),
@@ -377,6 +641,7 @@ def normalize_pages(document: dict[str, Any], case_data: dict[str, Any]) -> dict
         except (TypeError, ValueError):
             page["seconds"] = 0
         page["content_mode"] = str(page.get("content_mode") or ("keep" if page.get("source_slide") else "edit"))
+        page["claim_evidence"] = _claim_evidence(page)
     document["case_id"] = case_data["case_id"]
     document["slide_count"] = len(pages)
     document["requested_slide_count"] = case_data.get("requested_slide_count")
@@ -389,6 +654,7 @@ def outline_from_pages(document: dict[str, Any]) -> list[dict[str, Any]]:
     return [{
         "page": index, "id": page["id"], "role": page["role"], "claim": page.get("claim", page["title"]),
         "title": page["title"], "evidence": page.get("evidence", []), "notes": page.get("notes", ""),
+        "claim_evidence": page.get("claim_evidence", []),
         "seconds": page.get("seconds", 0), "source_slide": page.get("source_slide"),
         "content_mode": page.get("content_mode"),
     } for index, page in enumerate(document["pages"], 1)]

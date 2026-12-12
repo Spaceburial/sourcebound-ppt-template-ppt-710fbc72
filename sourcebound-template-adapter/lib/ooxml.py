@@ -1282,6 +1282,8 @@ def _footer_text(page: Mapping[str, Any]) -> str:
     visual = page.get("visual")
     if isinstance(visual, Mapping):
         for key in ("citation", "source"):
+            if not visual.get(key):
+                continue
             label = _source_label(visual.get(key))
             if key == "source" and visual.get(key):
                 label = posixpath.basename(str(visual.get(key)))
